@@ -69,8 +69,49 @@ contract AuctionHouse is ReentrancyGuard {
     event DepositRefunded(uint256 indexed auctionId, address indexed bidder, uint256 amount);
     event DepositSlashed(uint256 indexed auctionId, address indexed bidder, uint256 amount);
 
+    /// @notice Thrown when the NFT address is zero, this contract itself, or has no deployed code.
+    error InvalidNFTAddress();
+
+    /// @notice Thrown when the starting price is zero.
+    error InvalidStartingPrice();
+
+    /// @notice Thrown when the minimum deposit is zero.
+    error InvalidMinDeposit();
+
+    /// @notice Thrown when the commit phase duration is zero.
+    error InvalidCommitDuration();
+
+    /// @notice Thrown when the reveal phase duration is zero.
+    error InvalidRevealDuration();
+
+    /// @notice Thrown when the metadata CID is empty or contains only ASCII whitespace.
+    error EmptyMetadataCID();
+
+    /// @notice Thrown when attempting to list an NFT already held in escrow by this contract.
+    error NFTAlreadyEscrowed();
+
+    /// @notice Thrown when the caller is not the current owner of the NFT.
+    error NotNFTOwner();
+
+    /// @notice Thrown when this contract lacks ERC-721 transfer approval for the NFT.
+    error NFTNotApproved();
+
+    /// @notice Thrown when the NFT is not held by this contract after transferFrom.
+    error EscrowTransferFailed();
+
     /**
      * @notice Create an auction and transfer AssetNFT into contract escrow.
+     * @dev Permissionless: any NFT owner may create an auction after approving this contract.
+     *      Uses `transferFrom` (not `safeTransferFrom`) and verifies post-transfer custody.
+     *      Protected with `nonReentrant`; state is written only after escrow succeeds.
+     * @param nftAddress Deployed ERC-721 contract address.
+     * @param tokenId Token ID to transfer into escrow.
+     * @param startingPrice Starting bid floor in Wei (must be > 0).
+     * @param minDeposit Minimum commit deposit in Wei (must be > 0).
+     * @param commitDuration Commit phase length in seconds (must be > 0).
+     * @param revealDuration Reveal phase length in seconds (must be > 0).
+     * @param metadataCID Non-empty IPFS/Pinata metadata CID (must contain non-whitespace).
+     * @return auctionId Unique sequential ID assigned to the newly created auction.
      */
     function createAuction(
         address nftAddress,
@@ -80,9 +121,83 @@ contract AuctionHouse is ReentrancyGuard {
         uint256 commitDuration,
         uint256 revealDuration,
         string calldata metadataCID
-    ) external returns (uint256) {
-        // Pending: Validate inputs, transferFrom NFT to address(this), store Auction, emit AuctionCreated
-        revert("Not implemented yet");
+    ) external nonReentrant returns (uint256 auctionId) {
+        if (nftAddress == address(0) || nftAddress == address(this) || nftAddress.code.length == 0) {
+            revert InvalidNFTAddress();
+        }
+        if (startingPrice == 0) revert InvalidStartingPrice();
+        if (minDeposit == 0) revert InvalidMinDeposit();
+        if (commitDuration == 0) revert InvalidCommitDuration();
+        if (revealDuration == 0) revert InvalidRevealDuration();
+        if (!_hasNonWhitespace(bytes(metadataCID))) revert EmptyMetadataCID();
+
+        // Checked arithmetic prevents silent deadline wrap-around on extreme durations.
+        uint256 commitDeadline = block.timestamp + commitDuration;
+        uint256 revealDeadline = commitDeadline + revealDuration;
+
+        IERC721 nft = IERC721(nftAddress);
+        address currentOwner = nft.ownerOf(tokenId);
+        if (currentOwner == address(this)) revert NFTAlreadyEscrowed();
+        if (currentOwner != msg.sender) revert NotNFTOwner();
+
+        if (
+            nft.getApproved(tokenId) != address(this) &&
+            !nft.isApprovedForAll(msg.sender, address(this))
+        ) {
+            revert NFTNotApproved();
+        }
+
+        nft.transferFrom(msg.sender, address(this), tokenId);
+        if (nft.ownerOf(tokenId) != address(this)) revert EscrowTransferFailed();
+
+        auctionId = nextAuctionId;
+        unchecked {
+            nextAuctionId = auctionId + 1;
+        }
+
+        auctions[auctionId] = Auction({
+            auctionId: auctionId,
+            seller: msg.sender,
+            nftAddress: nftAddress,
+            tokenId: tokenId,
+            metadataCID: metadataCID,
+            startingPrice: startingPrice,
+            minDeposit: minDeposit,
+            commitDeadline: commitDeadline,
+            revealDeadline: revealDeadline,
+            highestBidder: address(0),
+            highestBid: 0,
+            status: AuctionStatus.ACTIVE
+        });
+
+        emit AuctionCreated(
+            auctionId,
+            msg.sender,
+            nftAddress,
+            tokenId,
+            startingPrice,
+            commitDeadline,
+            revealDeadline,
+            metadataCID
+        );
+    }
+
+    /**
+     * @dev Checks that a UTF-8 byte sequence contains at least one non-whitespace ASCII character.
+     */
+    function _hasNonWhitespace(bytes calldata data) private pure returns (bool) {
+        uint256 len = data.length;
+        for (uint256 i = 0; i < len; ) {
+            bytes1 b = data[i];
+            // Reject space (0x20) and ASCII control whitespace (\t, \n, \v, \f, \r: 0x09..0x0D).
+            if (b != 0x20 && (b < 0x09 || b > 0x0D)) {
+                return true;
+            }
+            unchecked {
+                ++i;
+            }
+        }
+        return false;
     }
 
     /**
