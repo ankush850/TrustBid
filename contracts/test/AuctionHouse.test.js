@@ -379,3 +379,94 @@ describe("AuctionHouse Security & Lifecycle", function () {
   // Pending: Add full tests for commit/reveal, settlement, deposit slashing,
   // zero-bid fallback and double-withdraw protection in their respective issues.
 });
+
+describe("AuctionHouse phase and read getters", function () {
+  async function phaseFixture() {
+    const [seller] = await ethers.getSigners();
+    const house = await ethers.deployContract("AuctionPhaseHarness");
+    const nft = await ethers.deployContract("AssetNFT");
+    await Promise.all([house.waitForDeployment(), nft.waitForDeployment()]);
+    const address = await house.getAddress();
+    const nftAddress = await nft.getAddress();
+    const issueAuction = async (commitDuration, revealDuration) => {
+      await nft.mintAsset(seller.address, "ipfs://phase-test");
+      const tokenId = await nft.totalMinted();
+      await nft.approve(address, tokenId);
+      await house.createAuction(nftAddress, tokenId, 1n, 1n, commitDuration, revealDuration, "ipfs://phase-test");
+    };
+    return { house, issueAuction };
+  }
+
+  it("keeps auction IDs zero-based and counts all successful creations", async function () {
+    const { house, issueAuction } = await loadFixture(phaseFixture);
+    expect(await house.getAuctionCount()).to.equal(0n);
+    await expect(house.getPhase(0n)).to.be.revertedWith("Auction does not exist");
+    await issueAuction(100n, 100n);
+    expect(await house.getAuctionCount()).to.equal(1n);
+    expect((await house.auctions(0n)).auctionId).to.equal(0n);
+    expect((await house.auctions(0n)).tokenId).to.equal(1n);
+    await issueAuction(200n, 200n);
+    expect(await house.getAuctionCount()).to.equal(2n);
+    expect((await house.auctions(1n)).auctionId).to.equal(1n);
+    expect((await house.auctions(1n)).tokenId).to.equal(2n);
+    await expect(house.getPhase(2n)).to.be.revertedWith("Auction does not exist");
+    await expect(house.getPhase(ethers.MaxUint256)).to.be.revertedWith("Auction does not exist");
+    await time.increaseTo((await house.auctions(1n)).revealDeadline);
+    expect(await house.getPhase(0n)).to.equal(2n);
+    expect(await house.getPhase(1n)).to.equal(2n);
+    await house.markSettledForTest(0n);
+    expect(await house.getAuctionCount()).to.equal(2n);
+  });
+
+  it("switches independently at exact deadlines for auctions with different schedules", async function () {
+    const { house, issueAuction } = await loadFixture(phaseFixture);
+    await issueAuction(100n, 100n);
+    await issueAuction(300n, 100n);
+    const first = await house.auctions(0n);
+    const second = await house.auctions(1n);
+    const phases = async (a, b) => {
+      expect(await house.getPhase(0n)).to.equal(a);
+      expect(await house.getPhase(1n)).to.equal(b);
+    };
+    await phases(0n, 0n);
+    await time.increaseTo(first.commitDeadline - 1n);
+    await phases(0n, 0n);
+    await time.increaseTo(first.commitDeadline);
+    await phases(1n, 0n);
+    await time.increaseTo(first.revealDeadline - 1n);
+    await phases(1n, 0n);
+    await time.increaseTo(first.revealDeadline);
+    await phases(2n, 0n);
+    await time.increaseTo(second.commitDeadline - 1n);
+    await phases(2n, 0n);
+    await time.increaseTo(second.commitDeadline);
+    await phases(2n, 1n);
+    await time.increaseTo(second.revealDeadline - 1n);
+    await phases(2n, 1n);
+    await time.increaseTo(second.revealDeadline);
+    await phases(2n, 2n);
+  });
+
+  for (const phase of [0n, 1n, 2n]) {
+    it(`gives SETTLED priority over timestamp phase ${phase}`, async function () {
+      const { house, issueAuction } = await loadFixture(phaseFixture);
+      await issueAuction(100n, 100n);
+      const auction = await house.auctions(0n);
+      if (phase === 1n) await time.increaseTo(auction.commitDeadline);
+      if (phase === 2n) await time.increaseTo(auction.revealDeadline);
+      expect(await house.getPhase(0n)).to.equal(phase);
+      await house.markSettledForTest(0n);
+      expect(await house.getPhase(0n)).to.equal(3n);
+      expect((await house.auctions(0n)).status).to.equal(1n);
+      if (phase < 2n) await time.increaseTo(auction.revealDeadline);
+      expect(await house.getPhase(0n)).to.equal(3n);
+      expect(await house.getAuctionCount()).to.equal(1n);
+    });
+  }
+
+  it("does not allow the test harness to mark a nonexistent auction settled", async function () {
+    const { house } = await loadFixture(phaseFixture);
+    await expect(house.markSettledForTest(0n)).to.be.revertedWith("Auction does not exist");
+    await expect(house.getPhase(0n)).to.be.revertedWith("Auction does not exist");
+  });
+});

@@ -1,6 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { Interface } from "ethers";
 import {
+  auctionPhaseName,
+  getAuctionCount,
+  getAuctionDetails,
+  getAuctionPhase,
+  getAuctionSummaries,
   computeBidCommitment,
   parseWeiAmount,
   validateSecret,
@@ -184,5 +190,207 @@ describe("validation helpers", () => {
     assert.ok(invalidResult.errors.bidAmountWei);
     assert.ok(invalidResult.errors.depositAmountWei);
     assert.ok(invalidResult.errors.bidderAddress);
+  });
+});
+
+describe("Auction read helpers", () => {
+  const seller = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+  const zeroAddress = "0x0000000000000000000000000000000000000000";
+  const huge = 12345678901234567890123456789n;
+
+  function auction(id) {
+    return {
+      auctionId: id,
+      seller,
+      nftAddress: seller,
+      tokenId: huge,
+      metadataCID: "ipfs://test-metadata",
+      startingPrice: huge,
+      minDeposit: huge + 1n,
+      commitDeadline: 2000000000n,
+      revealDeadline: 2000001000n,
+      highestBidder: zeroAddress,
+      highestBid: 0n,
+      status: 0n,
+    };
+  }
+
+  function mockAuctionHouse(count = 3n) {
+    const calls = { count: 0, details: [], phase: [] };
+    const contract = {
+      async getAuctionCount() { calls.count++; return count; },
+      async auctions(id) {
+        calls.details.push(id);
+        return id < count ? auction(id) : { ...auction(0n), seller: zeroAddress };
+      },
+      async getPhase(id) {
+        calls.phase.push(id);
+        if (id >= count) throw new Error("Auction does not exist");
+        return id % 4n;
+      },
+    };
+    return { contract, calls };
+  }
+
+  it("converts every Solidity phase including SETTLED", () => {
+    for (const [value, name] of ["COMMIT", "REVEAL", "ENDED", "SETTLED"].entries()) {
+      assert.equal(auctionPhaseName(BigInt(value)), name);
+      assert.equal(auctionPhaseName(String(value)), name);
+      assert.equal(auctionPhaseName(value), name);
+    }
+    for (const value of [-1n, 4n, 1.5, null, "REVEAL"]) {
+      assert.throws(() => auctionPhaseName(value));
+    }
+  });
+
+  it("reads the total count with no precision loss", async () => {
+    const { contract, calls } = mockAuctionHouse(huge);
+    assert.equal(await getAuctionCount(contract), huge);
+    assert.equal(calls.count, 1);
+  });
+
+  it("supports auction ID zero and uses the contract's phase rather than local time", async () => {
+    const { contract, calls } = mockAuctionHouse(4n);
+    assert.equal(await getAuctionPhase(contract, 0), "COMMIT");
+    assert.equal(await getAuctionPhase(contract, "1"), "REVEAL");
+    assert.equal(await getAuctionPhase(contract, 2n), "ENDED");
+    assert.equal(await getAuctionPhase(contract, 3n), "SETTLED");
+    assert.deepEqual(calls.phase, [0n, 1n, 2n, 3n]);
+    assert.equal(calls.count, 0);
+  });
+
+  it("reads all getter fields and keeps large values as bigints", async () => {
+    const { contract, calls } = mockAuctionHouse(huge + 1n);
+    assert.deepEqual(await getAuctionDetails(contract, huge.toString()), auction(huge));
+    assert.deepEqual(await getAuctionDetails(contract, 0), auction(0n));
+    assert.deepEqual(calls.details, [huge, 0n]);
+    assert.equal(calls.count, 0);
+  });
+
+  it("reads an actual Ethers v6 decoded public getter result", async () => {
+    const abi = new Interface([
+      "function auctions(uint256) view returns (uint256 auctionId, address seller, address nftAddress, uint256 tokenId, string metadataCID, uint256 startingPrice, uint256 minDeposit, uint256 commitDeadline, uint256 revealDeadline, address highestBidder, uint256 highestBid, uint8 status)",
+    ]);
+    const result = abi.decodeFunctionResult(
+      "auctions",
+      abi.encodeFunctionResult("auctions", Object.values(auction(0n)))
+    );
+    assert.deepEqual(await getAuctionDetails({ async auctions() { return result; } }, 0n), auction(0n));
+  });
+
+  it("accepts positional ABI tuples as well as named getter results", async () => {
+    const contract = { async auctions(id) { return Object.values(auction(id)); } };
+    assert.deepEqual(await getAuctionDetails(contract, 0n), auction(0n));
+  });
+
+  it("rejects malformed, unsafe, negative and overflowing IDs before calling the contract", async () => {
+    const { contract, calls } = mockAuctionHouse();
+    const invalid = [-1, -1n, 1.1, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, "", "abc", "1e3", null, undefined, true, 1n << 256n];
+    for (const id of invalid) {
+      await assert.rejects(getAuctionDetails(contract, id), /Auction ID/);
+      await assert.rejects(getAuctionPhase(contract, id), /Auction ID/);
+    }
+    assert.deepEqual(calls.details, []);
+    assert.deepEqual(calls.phase, []);
+  });
+
+  it("rejects nonexistent identifiers from both public getter and phase call", async () => {
+    const { contract } = mockAuctionHouse(1n);
+    await assert.rejects(getAuctionDetails(contract, 1n), /does not exist/);
+    await assert.rejects(getAuctionPhase(contract, 1n), /does not exist/);
+    const empty = mockAuctionHouse(0n).contract;
+    await assert.rejects(getAuctionDetails(empty, 0n), /does not exist/);
+    await assert.rejects(getAuctionPhase(empty, 0n), /does not exist/);
+  });
+
+  it("does not confuse a different returned auction ID with the requested one", async () => {
+    const contract = { async auctions() { return auction(1n); } };
+    await assert.rejects(getAuctionDetails(contract, 0n), /Invalid auction data/);
+  });
+
+  it("returns ordered summaries, reads count once and stops at the final auction", async () => {
+    const { contract, calls } = mockAuctionHouse(5n);
+    const page = await getAuctionSummaries(contract, { offset: 1n, limit: 2 });
+    assert.equal(page.total, 5n);
+    assert.equal(page.offset, 1n);
+    assert.equal(page.nextOffset, 3n);
+    assert.deepEqual(page.auctions.map(a => [a.auctionId, a.phase]), [[1n, "REVEAL"], [2n, "ENDED"]]);
+    assert.equal(page.auctions[0].startingPrice, huge);
+    assert.equal(calls.count, 1);
+    assert.deepEqual(calls.details, [1n, 2n]);
+    assert.deepEqual(calls.phase, [1n, 2n]);
+    const last = await getAuctionSummaries(contract, { offset: page.nextOffset, limit: 20 });
+    assert.deepEqual(last.auctions.map(a => a.auctionId), [3n, 4n]);
+    assert.equal(last.nextOffset, null);
+    assert.deepEqual(calls.details, [1n, 2n, 3n, 4n]);
+  });
+
+  it("keeps very large offsets and IDs exact", async () => {
+    const { contract } = mockAuctionHouse(huge + 2n);
+    const page = await getAuctionSummaries(contract, { offset: huge.toString(), limit: "10" });
+    assert.deepEqual(page.auctions.map(a => a.auctionId), [huge, huge + 1n]);
+    assert.equal(page.nextOffset, null);
+  });
+
+  it("returns an empty page for an empty contract or offset beyond the end", async () => {
+    for (const [count, offset] of [[0n, 0n], [3n, 3n], [3n, 9n]]) {
+      const { contract, calls } = mockAuctionHouse(count);
+      const page = await getAuctionSummaries(contract, { offset });
+      assert.deepEqual(page, { total: count, offset, auctions: [], nextOffset: null });
+      assert.equal(calls.count, 1);
+      assert.deepEqual(calls.details, []);
+      assert.deepEqual(calls.phase, []);
+    }
+  });
+
+  it("defaults to a 20-auction page and bounds the limit", async () => {
+    const { contract, calls } = mockAuctionHouse(30n);
+    for (const options of [{ limit: 0 }, { limit: 101 }, { limit: -1 }, { offset: -1 }, { offset: 1.2 }]) {
+      await assert.rejects(getAuctionSummaries(contract, options));
+    }
+    assert.equal(calls.count, 0);
+    const page = await getAuctionSummaries(contract);
+    assert.equal(page.auctions.length, 20);
+    assert.equal(page.nextOffset, 20n);
+    assert.equal(calls.count, 1);
+  });
+
+  it("limits simultaneous getter and phase calls while preserving order", async () => {
+    const { contract } = mockAuctionHouse(16n);
+    let active = 0;
+    let peak = 0;
+    for (const method of ["auctions", "getPhase"]) {
+      const original = contract[method].bind(contract);
+      contract[method] = async (...args) => {
+        active++;
+        peak = Math.max(peak, active);
+        try {
+          await new Promise(resolve => setTimeout(resolve, Number(args[0] % 3n)));
+          return await original(...args);
+        } finally {
+          active--;
+        }
+      };
+    }
+    const page = await getAuctionSummaries(contract);
+    assert.deepEqual(page.auctions.map(a => a.auctionId), Array.from({ length: 16 }, (_, i) => BigInt(i)));
+    assert.ok(peak <= 10);
+    assert.equal(active, 0);
+  });
+
+  it("preserves failed contract calls as causes and does not silently return partial pages", async () => {
+    const failure = new Error("RPC unavailable");
+    const { contract } = mockAuctionHouse(4n);
+    contract.getPhase = async id => {
+      if (id === 1n) throw failure;
+      return 0n;
+    };
+    await assert.rejects(getAuctionPhase(contract, 1n), err => err.cause === failure && /auction 1/.test(err.message));
+    await assert.rejects(getAuctionSummaries(contract, { limit: 4 }), err => err.cause === failure);
+    contract.auctions = async () => { throw failure; };
+    await assert.rejects(getAuctionDetails(contract, 0n), err => err.cause === failure);
+    contract.getAuctionCount = async () => { throw failure; };
+    await assert.rejects(getAuctionCount(contract), err => err.cause === failure);
+    await assert.rejects(getAuctionCount({}), /must provide getAuctionCount/);
   });
 });
