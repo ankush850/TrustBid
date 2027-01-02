@@ -173,3 +173,123 @@ export function computeBidCommitment(bidAmountWei, secret, bidderAddress) {
     [normalizedBidAmount, secret, normalizedAddress]
   );
 }
+
+// Phase ordering mirrors AuctionHouse.Phase, not AuctionStatus.
+const PHASE_NAMES = Object.freeze(["COMMIT", "REVEAL", "ENDED", "SETTLED"]);
+const MAX_AUCTION_PAGE_SIZE = 100n;
+const AUCTION_READ_BATCH_SIZE = 5;
+
+/** Parse uint256 values without silently rounding JavaScript numbers. */
+function parseAuctionUint(value, field) {
+  if (
+    typeof value !== "bigint" &&
+    !(typeof value === "string" && UNSIGNED_INT_PATTERN.test(value.trim())) &&
+    !(typeof value === "number" && Number.isSafeInteger(value))
+  ) {
+    throw new TypeError(`${field} must be a non-negative bigint, decimal integer string, or safe integer`);
+  }
+  const parsed = BigInt(value);
+  if (parsed < 0n || parsed > MAX_UINT256) {
+    throw new RangeError(`${field} must be within uint256 range`);
+  }
+  return parsed;
+}
+
+async function readAuctionContract(contract, method, ...args) {
+  if (!contract || typeof contract[method] !== "function") {
+    throw new TypeError(`AuctionHouse contract must provide ${method}()`);
+  }
+  try {
+    return await contract[method](...args);
+  } catch (cause) {
+    const target = args.length ? ` for auction ${args[0]}` : "";
+    throw new Error(`AuctionHouse ${method}() failed${target}: ${cause?.shortMessage ?? cause?.message ?? String(cause)}`, { cause });
+  }
+}
+
+/** Convert an on-chain Phase enum value to its stable name. */
+export function auctionPhaseName(value) {
+  const phase = parseAuctionUint(value, "Auction phase");
+  if (phase >= BigInt(PHASE_NAMES.length)) {
+    throw new RangeError(`Unknown auction phase: ${phase}`);
+  }
+  return PHASE_NAMES[Number(phase)];
+}
+
+/** Total auctions ever created, including ended and settled auctions. */
+export async function getAuctionCount(contract) {
+  return parseAuctionUint(await readAuctionContract(contract, "getAuctionCount"), "Auction count");
+}
+
+/** The contract, not the client clock, decides the phase. */
+export async function getAuctionPhase(contract, auctionId) {
+  const id = parseAuctionUint(auctionId, "Auction ID");
+  return auctionPhaseName(await readAuctionContract(contract, "getPhase", id));
+}
+
+/**
+ * Convert the public auctions getter's Ethers Result into an ordinary object.
+ * A nonexistent mapping key returns an empty struct rather than reverting.
+ */
+export async function getAuctionDetails(contract, auctionId) {
+  const id = parseAuctionUint(auctionId, "Auction ID");
+  const result = await readAuctionContract(contract, "auctions", id);
+  if (!result || typeof result !== "object") {
+    throw new Error(`Invalid auction data for ID ${id}`);
+  }
+  const field = (name, index) => result[name] ?? result[index];
+  const seller = field("seller", 1);
+  if (seller === ethers.ZeroAddress) {
+    throw new RangeError(`Auction ${id} does not exist`);
+  }
+  if (!ethers.isAddress(seller) || parseAuctionUint(field("auctionId", 0), "Returned auction ID") !== id) {
+    throw new Error(`Invalid auction data for ID ${id}`);
+  }
+
+  return {
+    auctionId: id,
+    seller,
+    nftAddress: field("nftAddress", 2),
+    tokenId: parseAuctionUint(field("tokenId", 3), "Token ID"),
+    metadataCID: field("metadataCID", 4),
+    startingPrice: parseAuctionUint(field("startingPrice", 5), "Starting price"),
+    minDeposit: parseAuctionUint(field("minDeposit", 6), "Minimum deposit"),
+    commitDeadline: parseAuctionUint(field("commitDeadline", 7), "Commit deadline"),
+    revealDeadline: parseAuctionUint(field("revealDeadline", 8), "Reveal deadline"),
+    highestBidder: field("highestBidder", 9),
+    highestBid: parseAuctionUint(field("highestBid", 10), "Highest bid"),
+    status: parseAuctionUint(field("status", 11), "Auction status"),
+  };
+}
+
+/**
+ * Read at most 100 auctions in zero-based ID order, using one count query and
+ * at most five concurrent auction reads (two RPC calls per auction).
+ * Reject on any failed read instead of silently returning an incomplete page.
+ * nextOffset is null when all currently known auctions have been read.
+ */
+export async function getAuctionSummaries(contract, { offset = 0n, limit = 20n } = {}) {
+  const start = parseAuctionUint(offset, "Offset");
+  const size = parseAuctionUint(limit, "Limit");
+  if (size === 0n || size > MAX_AUCTION_PAGE_SIZE) {
+    throw new RangeError(`Limit must be between 1 and ${MAX_AUCTION_PAGE_SIZE}`);
+  }
+  const total = await getAuctionCount(contract);
+  const end = start >= total ? start : start + (size < total - start ? size : total - start);
+  const auctions = [];
+  for (let cursor = start; cursor < end;) {
+    const batch = [];
+    for (let i = 0; i < AUCTION_READ_BATCH_SIZE && cursor < end; i++, cursor++) {
+      const id = cursor;
+      batch.push((async () => {
+        const [details, phase] = await Promise.all([
+          getAuctionDetails(contract, id),
+          getAuctionPhase(contract, id),
+        ]);
+        return { ...details, phase };
+      })());
+    }
+    auctions.push(...await Promise.all(batch));
+  }
+  return { total, offset: start, auctions, nextOffset: end < total ? end : null };
+}
